@@ -43,8 +43,39 @@ jobs:
           mkdir -p bundle music
           unzip -q inputs/bundle.zip -d bundle
           unzip -q inputs/music.zip -d music
+      # ort-sys rc.13 assumes the old Cargo OUT_DIR layout and tries to
+      # populate examples/ and deps/ without creating those directories.
+      # Support both layouts, then stage the exact DLL from the linked runtime.
+      - name: Prepare Cargo runtime directories
+        shell: pwsh
+        run: |
+          foreach ($profile in @('debug', 'release')) {
+            foreach ($dir in @('examples', 'deps', 'build/examples', 'build/deps')) {
+              New-Item -ItemType Directory -Force -Path "target/$profile/$dir" | Out-Null
+            }
+          }
+      - name: Compile crop validation tests
+        run: cargo test --locked cropedit::tests --no-run
+      - name: Stage debug DirectML runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = @('target/debug/build/DirectML.dll', 'target/debug/DirectML.dll') | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$source) { throw 'DirectML.dll was not staged by ort-sys' }
+          foreach ($dest in @('target/debug/DirectML.dll', 'target/debug/deps/DirectML.dll')) {
+            if (!(Test-Path $dest)) { Copy-Item -LiteralPath $source -Destination $dest }
+          }
       - name: Crop validation tests
         run: cargo test --locked cropedit::tests
+      - name: Compile embedded release
+        run: cargo build --locked --release --features embed
+      - name: Stage release DirectML runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path 'target/release/DirectML.dll')) {
+            Copy-Item -LiteralPath 'target/release/build/DirectML.dll' -Destination 'target/release/DirectML.dll'
+          }
       - name: Package Windows DirectML build
         run: cargo xtask dist
       - name: Check package and record checksum

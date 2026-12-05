@@ -7,9 +7,10 @@
 # `gpu_cuda12` on Linux -- because that is which build is being checked.
 name: CI
 
+# The fork's Windows DirectML workflow is its automatic build/test path.
+# Keep the upstream multi-platform checks available for manual diagnostics.
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
   pull_request:
 
 env:
