@@ -306,6 +306,24 @@ mod tests {
     /// A page that posts nothing leaves the probe's plan exactly as it was --
     /// including its cache stamp, which a manual plan would have replaced.
     #[test]
+    fn review_expands_equal_rect_shots_without_changing_decode_plan() {
+        let original = Plan {
+            segs: vec![(0, IDENTITY), (90, (0.1, 0.1, 0.7, 0.7))],
+            auto: vec![(0, IDENTITY)],
+            manual: true,
+            grid: 24,
+            escape_share: 0.0,
+            placed: 0,
+        };
+        let review = original.for_review(&[0.0, 1000.0, 2000.0, 3000.0, 3000.0], 30.0);
+        assert_eq!(review.segs.iter().map(|s| s.0).collect::<Vec<_>>(), vec![0, 30, 60, 90]);
+        assert_eq!(review.segs[1].1, IDENTITY);
+        assert_eq!(review.segs[3].1, original.segs[1].1);
+        assert!(review.auto.iter().all(|s| s.1 == IDENTITY));
+        assert_eq!(original.segs.len(), 2);
+    }
+
+    #[test]
     fn an_untouched_page_hands_back_no_plan() {
         let (src, s) = opened(&[(0.1, 0.1, 0.7, 0.7), IDENTITY]);
         assert!(finish(&s, &src).is_none());

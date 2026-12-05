@@ -128,6 +128,29 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Expand the merged decode plan for interactive review only. Every detected
+    /// shot gets its own editable rectangle, including shots sharing a crop.
+    /// Keep existing manual segment starts and restore the original automatic
+    /// rectangle by time, not by index (the two plans may have different lengths).
+    pub fn for_review(&self, cuts_ms: &[f64], fps: f64) -> Plan {
+        let mut starts = shot_frames(cuts_ms, fps);
+        starts.extend(self.segs.iter().map(|s| s.0));
+        starts.sort_unstable();
+        starts.dedup();
+        let at = |segs: &[(usize, Rect)], f: usize| {
+            segs[segs.partition_point(|s| s.0 <= f).saturating_sub(1)].1
+        };
+        let auto = if self.auto.is_empty() { &self.segs } else { &self.auto };
+        Plan {
+            segs: starts.iter().map(|&f| (f, at(&self.segs, f))).collect(),
+            auto: starts.iter().map(|&f| (f, at(auto, f))).collect(),
+            manual: self.manual,
+            grid: self.grid,
+            escape_share: self.escape_share,
+            placed: self.placed,
+        }
+    }
+
     pub fn is_identity(&self) -> bool {
         self.segs.iter().all(|&(_, r)| is_whole(r))
     }

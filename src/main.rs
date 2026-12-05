@@ -1649,6 +1649,7 @@ fn crop_page(
     probed: bool,
     dur_ms: f64,
     man: &bundle::Manifest,
+    cuts: &[f64],
 ) -> Result<Option<autocrop::Plan>> {
     let someone = live.tty || live.sink.is_some();
     if !(cli.crop_edit || (!cli.no_crop_edit && someone && probed)) {
@@ -1656,9 +1657,10 @@ fn crop_page(
     }
     let (w, h) = ffmpeg::dims(norm)?;
     live.setup("console.stage.cropedit", t!("console.cropedit.waiting"));
+    let review_plan = plan.for_review(cuts, man.grid_fps);
     let edited = cropedit::edit(
         norm,
-        plan,
+        &review_plan,
         dur_ms,
         man.grid_fps,
         w as f64 / h.max(1) as f64,
@@ -2294,7 +2296,7 @@ fn draft(
         // would re-encode the whole video. It opens on the identity plan too
         // -- "the attention wants the whole frame" is exactly the answer
         // someone may want to overrule.
-        let p = match crop_page(&cli, &live, &norm, &p, probed, dur_ms, man)? {
+        let p = match crop_page(&cli, &live, &norm, &p, probed, dur_ms, man, &cuts)? {
             Some(edited) => {
                 autocrop::write_cached(&cache.dir, man, &edited, gamma)?;
                 live.done("console.stage.cropedit", &autocrop::stage_line(&edited, false));
