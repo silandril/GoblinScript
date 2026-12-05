@@ -35,6 +35,10 @@ use tiny_http::{Method, Response};
 use crate::autocrop::{Plan, Rect, IDENTITY};
 use crate::review::{header, json_response, open_browser, serve_file_threaded, video_ctype};
 
+// Manual framing may isolate a smaller region. Automatic probing and its
+// normalization-height policy retain autocrop::MIN_SIDE_FRAC.
+const MANUAL_MIN_SIDE_FRAC: f64 = 0.20;
+
 /// What the page edits and what the caller gets back.
 struct Session {
     /// One entry per shot, in plan order: where it starts (frame), and the
@@ -76,7 +80,7 @@ impl Session {
             // goblins will actually read
             "fps": self.fps,
             "aspect": self.aspect,
-            "cap": crate::autocrop::MIN_SIDE_FRAC,
+            "cap": MANUAL_MIN_SIDE_FRAC,
         })
     }
 }
@@ -262,7 +266,7 @@ fn legal(r: Rect) -> Option<Rect> {
     if ![x, y, w, h].iter().all(|v| v.is_finite()) {
         return None;
     }
-    let cap = crate::autocrop::MIN_SIDE_FRAC;
+    let cap = MANUAL_MIN_SIDE_FRAC;
     let w = w.clamp(cap, 1.0);
     let h = h.clamp(cap, 1.0);
     let x = x.clamp(0.0, 1.0 - w);
@@ -407,14 +411,15 @@ mod tests {
             serde_json::from_str(&ask("GET /api/state HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
                 .expect("state is json");
         assert_eq!(state["segs"].as_array().unwrap().len(), 2);
-        assert_eq!(state["cap"].as_f64().unwrap(), crate::autocrop::MIN_SIDE_FRAC);
+        assert_eq!(state["cap"].as_f64().unwrap(), MANUAL_MIN_SIDE_FRAC);
+        assert_eq!(crate::autocrop::MIN_SIDE_FRAC, 0.6667);
         // the page steps a frame at a time, so it is told the frame grid
         assert_eq!(state["fps"].as_f64().unwrap(), 30.0);
         assert_eq!(state["dur_ms"].as_f64().unwrap(), 60_000.0);
         assert!(!state["segs"][0]["hand"].as_bool().unwrap());
 
         let after: serde_json::Value =
-            serde_json::from_str(&ask(&post("/api/rects", r#"{"i":1,"rect":[0.2,0.2,0.7,0.7]}"#)))
+            serde_json::from_str(&ask(&post("/api/rects", r#"{"i":1,"rect":[0.2,0.2,0.2,0.2]}"#)))
                 .expect("the post answers with the new state");
         assert!(after["segs"][1]["hand"].as_bool().unwrap());
         assert!((after["segs"][1]["rect"][0].as_f64().unwrap() - 0.2).abs() < 1e-9);
@@ -425,6 +430,8 @@ mod tests {
         assert!(got.manual);
         assert_eq!(got.segs.len(), 2);
         assert!((got.segs[1].1 .0 - 0.2).abs() < 1e-9);
+        assert!((got.segs[1].1 .2 - 0.2).abs() < 1e-9);
+        assert!((got.segs[1].1 .3 - 0.2).abs() < 1e-9);
     }
 
     /// The page is a page: every posted rect is checked before it can become a
@@ -434,8 +441,10 @@ mod tests {
         assert_eq!(legal((0.0, 0.0, 1.0, 1.0)), Some(IDENTITY));
         assert!(legal((f64::NAN, 0.0, 0.5, 0.5)).is_none());
         // past the zoom cap on either axis: lifted to it
-        let r = legal((0.4, 0.4, 0.2, 0.2)).unwrap();
-        assert!((r.2 - crate::autocrop::MIN_SIDE_FRAC).abs() < 1e-12);
+        assert_eq!(legal((0.4, 0.4, 0.2, 0.2)), Some((0.4, 0.4, 0.2, 0.2)));
+        let r = legal((0.4, 0.4, 0.1, 0.05)).unwrap();
+        assert!((r.2 - MANUAL_MIN_SIDE_FRAC).abs() < 1e-12);
+        assert!((r.3 - MANUAL_MIN_SIDE_FRAC).abs() < 1e-12);
         // off the frame: brought back inside it, whole
         let r = legal((0.9, -0.5, 0.8, 0.8)).unwrap();
         assert!(r.0 + r.2 <= 1.0 + 1e-12 && r.1 >= 0.0);
