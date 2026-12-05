@@ -102,6 +102,14 @@ struct Cli {
     #[arg(long, value_name = "DIR")]
     cache: Option<PathBuf>,
 
+    /// Override the scene-transition probability threshold (0 < value < 1).
+    #[arg(long)]
+    scene_threshold: Option<f64>,
+
+    /// Override minimum spacing between detected cuts, in seconds (0..=10).
+    #[arg(long)]
+    scene_min_gap: Option<f64>,
+
     /// Keep the working files (transcode + latents, ~1 MB per second of
     /// video) after a successful draft too: re-drafting the same video, e.g.
     /// with a future version, then skips the heavy work.
@@ -2211,7 +2219,10 @@ fn draft(
     }
 
     // 2. cuts -- the model reads them as a flag channel, the styler as spans
-    let cuts = match cache.read_cuts(man, &norm_id, span_ms) {
+    let mut cut_man = (*man).clone();
+    if let Some(v) = cli.scene_threshold { cut_man.transnet.thr = v; }
+    if let Some(v) = cli.scene_min_gap { cut_man.transnet.min_gap_s = v; }
+    let cuts = match cache.read_cuts(&cut_man, &norm_id, span_ms) {
         Some(c) => {
             live.done("console.stage.cuts", &t!("console.cuts.reused", n = c.len()));
             c
@@ -2221,8 +2232,8 @@ fn draft(
             live.setup("console.stage.cuts", t!("console.cuts.loading"));
             let mut sess = b.transnet_session()?;
             let pb = live.stage("console.stage.cuts", n_frames, man.grid_fps);
-            let c = boundaries::find_cuts(&norm, &mut sess, man, n_frames, max_s, &pb)?;
-            cache.write_cuts(man, &norm_id, span_ms, &c)?;
+            let c = boundaries::find_cuts(&norm, &mut sess, &cut_man, n_frames, max_s, &pb)?;
+            cache.write_cuts(&cut_man, &norm_id, span_ms, &c)?;
             let s = t.elapsed().as_secs_f64();
             live.done(
                 "console.stage.cuts",
@@ -3114,6 +3125,14 @@ fn real_main() -> Result<()> {
             .and_then(|p| p.parent().map(|d| d.join("cache")))
             .unwrap_or_else(|| PathBuf::from("cache"))
     });
+
+    // Different cut settings also change the automatic crop and head inputs.
+    // Isolate their working files rather than reusing an incompatible plan.
+    anyhow::ensure!(cli.scene_threshold.is_none_or(|v| v.is_finite() && v > 0.0 && v < 1.0), "scene threshold must be between 0 and 1 (exclusive)");
+    anyhow::ensure!(cli.scene_min_gap.is_none_or(|v| v.is_finite() && (0.0..=10.0).contains(&v)), "scene minimum gap must be between 0 and 10 seconds");
+    let cache_root = if cli.scene_threshold.is_some() || cli.scene_min_gap.is_some() {
+        cache_root.join(format!("scene-thr-{}-gap-{}", cli.scene_threshold.map_or_else(|| "default".to_string(), |v| v.to_string()), cli.scene_min_gap.map_or_else(|| "default".to_string(), |v| v.to_string())))
+    } else { cache_root };
 
     // Before anything builds a session -- including the loader thread below and
     // the POST line that reports which chain it will walk.
