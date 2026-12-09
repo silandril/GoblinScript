@@ -1,5 +1,7 @@
 # GoblinScript
 
+**MotionLab integration:** See [MOTIONLAB-INTEGRATION.md](MOTIONLAB-INTEGRATION.md) for the optional local API connection, application-owned lifecycle, and consumer implementation guidance. This is documentation only; existing workflows are unchanged.
+
 Drop in a video, get a funscript. **Made by real goblins.**
 
 A goblin watches the video and scrawls a matching script: strokes where the
