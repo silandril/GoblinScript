@@ -21,10 +21,38 @@ After receiving the handshake, retry authenticated GET `/v1/health` with a bound
 An independently launched service may also be used if explicitly configured with its current port and token. A consumer must not shut down a service it does not own. For an owned process, close sessions, POST `/v1/shutdown`, await termination with a bounded grace period, and only force-stop its own child if necessary. The service currently defaults to a persistent local cache; if running multiple independent service instances, use distinct `--cache-dir` paths to avoid concurrent access to the same cache. Avoid concurrent GPU validation or heavy perception sessions.
 
 
-The scene identity registry is now the default API engine (profile `motionlab-identity-registry-exp-4`). Use `--legacy` to explicitly launch the original `motionlab-consolidated-1` engine. The existing `--identity-registry` flag remains supported as an explicit selection of the default. Registry v3 was externally validated on constructed 720p30 transport at 6 and 30 Hz. The new v4 storage implementation is pending local long-scene validation; natural-motion accuracy remains under evaluation. The experimental profile uses approximately three pose refreshes per second and a four-second candidate identity-link horizon, derived from median decoded sample spacing. It consolidates scene-local identities retrospectively, preserves raw evidence under `raw_evidence` in observations, and may use the independent person detector even with object tracking disabled. Scene observations are spooled to temporary SQLite storage with no fixed scene-frame or tracklet ceiling; identity resolution and projection retain the actual scene boundary. Existing decoder/cache/disk and interpretation request capacity limits still apply. Cache compatibility is profile-specific. Use only after the active research test finishes.
+The scene identity registry is now the default API engine (profile `motionlab-identity-registry-exp-10`). Use `--legacy` to explicitly launch the original `motionlab-consolidated-1` engine. The existing `--identity-registry` flag remains supported as an explicit selection of the default. The registry was externally validated on constructed 720p30 transport at 6 and 30 Hz; natural-motion accuracy remains under evaluation. The experimental profile uses approximately five pose refreshes per second (v10) and a four-second candidate identity-link horizon, derived from median decoded sample spacing. It consolidates scene-local identities retrospectively, preserves raw evidence under `raw_evidence` in observations, and may use the independent person detector even with object tracking disabled. Scene observations are spooled to temporary SQLite storage with no fixed scene-frame or tracklet ceiling; identity resolution and projection retain the actual scene boundary. Existing decoder/cache/disk and interpretation request capacity limits still apply. Cache compatibility is profile-specific. Use only after the active research test finishes.
 
 
-For registry v4, `/v1/capabilities` reports `identity_registry.scene_observation_storage = "temporary_sqlite"`, `fixed_scene_frame_limit = false` and `fixed_scene_tracklet_limit = false` within `identity_registry`. The previous `limits.max_scene_sampled_frames` and `limits.max_scene_tracklets` are no longer present. All profiles advertise `limits.max_result_samples`. Do not assume the former scene ceilings or pre-split videos to satisfy them. After updating the provider, restart its process, confirm the handshake and capabilities, and perform a new analysis; do not mix older analysis IDs or cached observations with the new profile. `/geometry` includes `identity_revision`, `identity_discontinuities`, per-entity `identity_status` and `identity_evidence_id`; the first geometry frame of each scene and scene metadata expose identity summary counts. These are diagnostics, not calibrated identity certainty. Keep canonical IDs for selection and display; raw evidence IDs are provenance only. Never infer a motion derivative across an identity discontinuity. Provisional observations remain in `/observations` rather than becoming selectable targets.
+For the registry profile, `/v1/capabilities` advertises disk-backed scene storage and the absence of fixed scene ceilings, and all profiles advertise `max_result_samples`. `/geometry` includes `identity_revision`, `identity_discontinuities`, per-entity `identity_status` and `identity_evidence_id`; the first geometry frame of each scene and scene metadata expose identity summary counts. These are diagnostics, not calibrated identity certainty. Keep canonical IDs for selection and display; raw evidence IDs are provenance only. Never infer a motion derivative across an identity discontinuity. Provisional observations remain in `/observations` rather than becoming selectable targets.
+
+## Compatibility policy — required for every consumer
+
+The API contract version and engine profile are separate. The current API version is `0.1`; `engine_profile` identifies the perception implementation and cache compatibility, not the API contract. The current registry profile is `motionlab-identity-registry-exp-10` **for information only** and will change during development.
+
+- Never require an exact engine profile string, a particular `exp-N` suffix, or a minimum numerical profile revision. Remove existing checks requiring `motionlab-identity-registry-exp-4`; do not merely replace the literal with v10.
+- Check the API version against versions actually supported by the consumer (currently `0.1`), then query authenticated `GET /v1/capabilities`. If canonical person identity/geometry is required, require `identity_registry.geometry_identity_metadata == true`. If persistent scene inventory is required, check `scene_presence` and supported states/schema. If anatomical plausibility metadata is required, check `motion_plausibility` and supported revision. Check requested relationships, measurements, transformations and limits against capabilities.
+- Accept any engine profile, including unfamiliar future profiles, whose actual API version, capabilities and response schemas satisfy the workflow. Reject unsupported contract versions or missing required capabilities with a diagnostic naming the actual incompatibility. Do not tell the user to update merely because the profile differs from an example.
+- Verify that startup, health and capabilities describe the same running service. This is a consistency check, not an engine revision pin. Record the actual profile for diagnostics and include it in consumer-owned persisted analysis/cache compatibility keys along with source identity, analysis options and relevant contract/schema versions. Never reuse incompatible evidence or spoof a profile. Restart owned services and reanalyze after an engine update; IDs are scoped to their analysis and scene.
+- Launch with normal default arguments (no profile flag). Use `--legacy` only for an explicitly requested compatible legacy workflow. `--identity-registry` remains accepted.
+
+Illustrative startup logic:
+```text
+health = authenticated GET /v1/health
+caps = authenticated GET /v1/capabilities
+require health.process == "ready"
+require health.api_version is in supported_api_versions
+require caps.api_version == health.api_version
+require caps.engine_profile == health.engine_profile
+if workflow_requires_canonical_identity:
+    require caps.identity_registry.geometry_identity_metadata == true
+if workflow_requires_presence:
+    require supported scene_presence states and schema
+require requested features are present in caps
+log actual engine_profile
+# No fixed engine profile or exp-N comparison.
+```
+Validate actual response schemas at the application boundary. Features not required by the workflow need not be mandatory.
 
 ## Discovery and documentation
 
