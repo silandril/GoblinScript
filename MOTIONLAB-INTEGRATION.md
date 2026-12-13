@@ -66,7 +66,7 @@ Paths below are relative to the origin, not to an additional /v1 prefix.
 2. POST `/v1/sessions/{sid}/analyses` with `{"options":{"sample_hz":6,"enable_objects":false}}`. Retain `analysis_id` and `job_id`. Optional `start_s`, `end_s` and `force` (top level, bypass cache) are supported. Default sampling is 6 Hz, permitted 1–30 Hz, no upsampling.
 3. Poll GET `/v1/jobs/{job_id}` asynchronously. States: queued, running, cancel_requested, succeeded, failed, cancelled. Use stage, processed and total (may be null) for progress; handle error details and allow cancellation via POST `/v1/jobs/{job_id}/cancel`. Proceed only on succeeded.
 4. GET `/v1/analyses/{aid}`, `/scenes`, `/focals` and `/geometry?cursor=-1&limit=200` (append suffixes to /v1/analyses/{aid}). Use `next_cursor` until null; page limit up to 1000. Raw evidence is at `/observations`. Geometry is already mapped to source-image pixels and includes source dimensions, time_s, source_frame, scene_id, entities with box/center/points, and explicit connections with source_id, target_id, source_xy, target_xy, vector, status and confidence. Preserve missing values, confidence, timestamps and scene boundaries. Do not multiply the geometry by the analysis scale again.
-5. Present the engine-proposed target, region and point candidates; selection is not arbitrary ROI drawing. GET `/v1/sessions/{sid}/selection`; PUT the same route with `{"expected_revision":<current revision>,"focal_ids":[<returned IDs>],"weights":{}}`. Empty focal selection uses automatic selection. Weights are optional 0–100 priorities keyed by returned focal IDs. A new active analysis resets selection and corrections; reread current revisions.
+5. Present the engine-proposed target, region and point candidates; ordinary selection is not arbitrary ROI drawing. NMS separately supports one explicit scoped manual point (see below). GET `/v1/sessions/{sid}/selection`; PUT the same route with `{"expected_revision":<current revision>,"focal_ids":[<returned IDs>],"weights":{}}`. Empty focal selection uses automatic selection. Weights are optional 0–100 priorities keyed by returned focal IDs. A new active analysis resets selection and corrections; reread current revisions.
 6. POST `/v1/sessions/{sid}/results` with e.g. `{"layer":"interpreted","scope":{"start_s":0,"end_s":20},"measurements":["distance","relative_velocity","projected_angle"],"relationships":["intra_person","person_person"]}`. Poll the returned job_id. GET `/v1/results/{result_id}` for series, general_confidence and coverage; GET `/v1/results/{result_id}/samples?cursor=0&limit=200` for paged samples until next_cursor is null. IDs are scoped to their analysis and scene. Use returned units and reference semantics; do not equate projected image angles with physical orientation.
 7. For visualization, optionally GET `/v1/sessions/{sid}/frame?source_frame=<index>` (JPEG bytes, not JSON; X-Source-Frame, X-Source-Time-S, X-Source-Width and X-Source-Height headers). Alternatively render the same local video and synchronize using source timestamps/frame numbers.
 8. DELETE results when no longer needed; DELETE `/v1/sessions/{sid}` when done. Cached perception can be reused for compatible sources and options. Selection, corrections and interpretations are session-scoped, not persistent preferences.
@@ -137,16 +137,175 @@ When `capabilities.body_joint_evidence` advertises revision `body-joint-evidence
 
 ### Independent gross motion (when advertised)
 
-In v11 and compatible future profiles, check `capabilities.gross_motion.geometry` and supported revision; do not require a specific profile string. Each supported person geometry entity has `gross_motion` with `profile`, `box_center_px`, `box_velocity_px_s`, `visual_velocity_px_s`, `box_environment_residual_px_s`, `visual_environment_residual_px_s`, `visual_support`, `camera_status`, `continuity`. Top-level `experimental_gross_motion.pairs[]` contains source/target entity IDs and the four velocity/residual vectors (target minus source). Values in geometry are source pixels or source pixels/s; in observations they are analysis pixels or analysis pixels/s. Gross evidence is additive, not a replacement for anatomy or existing connections. Box-center motion measures clipped visible box displacement; visual motion uses median forward/backward-checked local texture displacement, excluding competing person boxes, at least five supporting points. Neither is guaranteed physical body-center or surface motion. Camera residual requires an accepted estimate; unknown camera compensation is null, not zero. No derivative across missing observations, identity evidence changes or cuts. Read these fields directly from geometry; current interpretation API accepts only geometry/checked motion_source (gross motion is not yet a selectable interpretation source). Use capability discovery and gracefully omit unsupported optional fields.
+In v11 and compatible future profiles, check `capabilities.gross_motion.geometry` and supported revision; do not require a specific profile string. Each supported person geometry entity has `gross_motion` with `profile`, `box_center_px`, `box_velocity_px_s`, `visual_velocity_px_s`, `box_environment_residual_px_s`, `visual_environment_residual_px_s`, `visual_support`, `camera_status`, `continuity`. Top-level `experimental_gross_motion.pairs[]` contains source/target entity IDs and the four velocity/residual vectors (target minus source). Values in geometry are source pixels or source pixels/s; in observations they are analysis pixels or analysis pixels/s. Gross evidence is additive, not a replacement for anatomy or existing connections. Box-center motion measures clipped visible box displacement; visual motion uses median forward/backward-checked local texture displacement, excluding competing person boxes, at least five supporting points. Neither is guaranteed physical body-center or surface motion. Camera residual requires an accepted estimate; unknown camera compensation is null, not zero. No derivative across missing observations, identity evidence changes or cuts. Read these fields directly from geometry or use the explicit gross_visual/gross_box interpreted velocity sources when advertised by capabilities.gross_motion.interpretation_motion_source. See the gross-motion interoperability section below for restrictions. Use capability discovery and gracefully omit unsupported optional fields.
 
 ### Reference and active target terminology — interpretation guidance, not current API fields
 
 - **Reference target:** the selected semi-fixed spatial reference for an interaction. It can move; compensate its translation when calculating relative motion. Maintain continuity within an interaction when evidence allows.
 - **Active target:** the target producing the motion of interest; it can change as activity changes. It is not necessarily the reference target. Neither label means biggest box, highest detector score or first ID.
-- **Interaction interval:** proposed future additive grouping within a scene by sustained relevant target count and reference target. Transient detection loss or changes in active target alone should not create a new interval. No such engine-provided interval or reference/active classification is exposed today. Consumer-defined role annotations must be explicitly identified as consumer interpretation.
+- **Interaction interval:** consumer-defined additive grouping within a scene by sustained relevant target count and reference target. Transient detection loss or changes in active target alone should not create a new interval. No automatic engine-provided interaction segmentation or reference/active classification is exposed today. NMS supports explicit consumer-defined interaction IDs and bounded sampled intervals. Consumer-defined role annotations must be explicitly identified as consumer interpretation.
 - One relevant person: prioritize individual anatomical and environment-relative motion. Two related persons: prioritize interpersonal relative motion, retain both individual and environment-relative evidence. Do not silently discard valid motion because the target is less active. For ambiguous scenes or additional people, expose engine candidates and let consumer choose supported focals. Do not force an exact target count.
 
 Recommended UI: present the scene list and persistent person inventory; separate observed geometry from retained identities; show selectable regions/targets/points with stable IDs and unknown states; visualize supported connections with source-coordinate overlays; select measurement series by scene and directed endpoints; distinguish image motion, camera residual, gross visual/box motion and anatomical evidence. Avoid declaring a target stationary or an interval ended solely because its geometry is missing.
+
+
+## Normalized Motion Signal (NMS) — consumer implementation reference
+
+### Purpose and intended use
+
+NMS converts the changing separation of two explicitly selected focal endpoints into a bounded, time-aligned 0–100 signal. It is intended for consumer applications that need a simple motion representation without implementing their own perception, normalization, or timeline simplification. The existing observation, geometry and interpreted-result routes remain available for diagnosis and detailed measurements. NMS is an additive alpha feature, not a replacement for those routes, a semantic action classifier, or a physical 3D measurement.
+
+| Feature | Why it exists | Intended consumer use |
+|---|---|---|
+| Scene and interaction scope | Avoid combining unrelated motion or normalization ranges | Select one scene and a meaningful bounded interval within it; use a consumer-owned interaction ID |
+| Explicit focal A/B | Avoid guessing which body parts or people matter | Display engine candidates and let the user select two endpoints |
+| Manual focal | Handle an unidentified moving feature or a useful environmental reference | Replace exactly one endpoint with a single scene/interaction-scoped click |
+| Primary normalized separation | Express compression and expansion on a consistent within-interaction scale | Plot or consume values 0–100 with timing and evidence state |
+| Raw distance and fitted envelope | Explain what the normalized values mean and reveal unreliable fits | Inspect projected distances, range, clipping and coverage before using the signal |
+| Crossing events | Describe traversal timing without imposing a fixed time sampling rate | Analyze movement through successive position levels and direction reversals |
+| Shared adaptive timeline | Reduce redundant samples without losing required geometry or state changes | Reconstruct supported channels at playback time using the explicit interpolation rules |
+| Endpoint overlays | Make focal choice and tracking visually verifiable | Draw both endpoints and a connecting line over source media |
+| Independent orientation channels | Describe changes not explained by separation alone | Treat provisional projected lean separately for each endpoint; leave unsupported attributes unavailable |
+| Native evidence view | Enable diagnosis, validation and downstream choices without reconstructing discarded evidence | Page exact sampled endpoint positions, raw distances, channel states and raw projected angles |
+
+### Discovery, hierarchy and endpoint selection
+
+Require the supported API version, authenticated capabilities and response schema, not a fixed engine-profile name. NMS is currently advertised by the default perception implementation. The previous engine remains optional and must not be assumed to support NMS. Check that `capabilities.nms.result_type == "nms"`, that its revision and views are supported by your client, and that the requested focal/secondary types are available. The accepted alpha revision is named `nms-api-v1-candidate`; response schema is `motionlab.nms.v1`. The suffix is deliberate: signal coverage and natural-scene accuracy remain provisional. When absent, disable this feature rather than manufacture a substitute signal.
+
+The hierarchy is source media → analysis (immutable evidence ID) → engine-detected scene → consumer-defined interaction interval → selected focal A/B → timestamped result. A scene is an engine continuity boundary, not necessarily a single activity. An interaction ID is a nonempty consumer string (1–128 characters) attached to an explicit interval; the API does not automatically segment or classify interactions, nor persist a registry of consumer interaction IDs. A person target is a scene-local canonical identity, a region is a selectable grouping (single-person region or multi-person region), and an individual point is an anatomical landmark belonging to a target. A reference target need not be motionless; an active target is the one producing motion of interest. Neither is automatically inferred by NMS. A is the designated reference endpoint and B its partner; scalar separation is symmetric. Do not equate the interaction axis with instantaneous velocity.
+
+Retrieve `/v1/analyses/{aid}/scenes`, `/focals`, and paged `/geometry` first. Select returned inventory IDs, not guessed labels or raw evidence IDs. Supported NMS endpoints are person target IDs (center), a single-person region ID (same center), or individual supported joint IDs advertised by `nms.supported_points`: left/right shoulder, wrist, hip and ankle. The endpoint must be in the selected scene and inventory. A multi-person region is not a single unambiguous endpoint; show its member targets separately. The underlying research can calculate shoulder/hip midpoints, but those are not selectable public inventory IDs in this revision. Two distinct landmarks of the same person may be selected. Target center and its single-person region are identical definitions and cannot form a pair. Do not fabricate a point for an occluded body part.
+
+### Request, result lifecycle and practical example
+
+All requests use the usual local bearer authorization. The following IDs and numeric values are illustrative; substitute actual inventory IDs and exact sampled source-frame ordinals returned by geometry, not sample-array offsets or guessed video times.
+
+```http
+POST /v1/sessions/{sid}/results
+Content-Type: application/json
+
+{
+  "result_type": "nms",
+  "analysis_id": "analysis-id-from-analysis-job",
+  "evidence_id": "evidence-id-from-analysis-metadata",
+  "scene_id": 0,
+  "interaction_id": "interaction-01",
+  "start_source_frame": 120,
+  "end_source_frame": 240,
+  "focals": {"A":"s0p1", "B":"s0p2/left_wrist"}
+}
+```
+
+Both bounds are **inclusive exact sampled source-frame ordinals**, within the same existing scene. Select a sufficiently long meaningful interaction; never split just because one person briefly disappears. The current limit is 1,000 sampled frames per interaction request (not per scene), 64 MiB selected observation evidence, and 128 MiB decoded manual RGB raster or the smaller server spool limit. At 6 Hz, 1,000 sampled frames spans approximately 166.5 seconds if sampling is regular. If necessary, select shorter meaningful interactions, acknowledging that each has an independent envelope; do not concatenate independently normalized results as a single absolute distance scale. NMS rejects nonempty session selection weights/focal IDs, aliases or exclusion controls instead of ignoring them. Use the existing revision-aware control routes to clear those controls explicitly if appropriate, or use a separate session on the same evidence; do not overwrite unrelated user corrections silently. NMS requests carry their own explicit focal selection. Do not send legacy transformation, measurement, interpolation or motion_source fields in an NMS request.
+
+The POST returns HTTP 202 and `{"result_id":"...","job_id":"...","state":"queued"}`. Poll `GET /v1/jobs/{job_id}`; only use results after succeeded. Failed, cancelled and pending are not valid result data. For cancellation POST the existing job cancel route. The result summary at `GET /v1/results/{rid}` includes the request, analysis/evidence identifiers, control revision snapshots, result_type, schema/revision, scope, source_scope, source_size, analysis_size, scale, coordinate_system, coordinate_mapping, coordinate_channel_encoding, metric, envelope_method, envelope_status, envelope, coverage, compact metadata, focal_ids, resolved focals, sample_counts, secondary_status, tilt_status, lateral_rotation_status and limitations. This is not the legacy series/interval schema.
+
+```json
+{
+  "result_type":"nms",
+  "schema":"motionlab.nms.v1",
+  "revision":"nms-api-v1-candidate",
+  "state":"ready",
+  "source_scope":{"scene_id":0,"interaction_id":"interaction-01",
+    "start_source_frame":120,"end_source_frame":240,"bounds":"inclusive_sampled"},
+  "source_size":[1280,720],
+  "analysis_size":[384,216],
+  "scale":[3.3333333333333335,3.3333333333333335],
+  "coordinate_system":"source_image_pixels",
+  "coordinate_mapping":"existing_api_axis_scale",
+  "coordinate_channel_encoding":"percent_of_axis_size",
+  "metric":"projected_source_diagonal",
+  "envelope_method":"quantile",
+  "envelope_status":"valid",
+  "envelope":{"lower":0.1,"upper":0.3,"span":0.2},
+  "coverage":0.8,
+  "sample_counts":{"compact":12,"native":25,"crossings":15},
+  "secondary_status":"experimental_projected_lean_raster_up",
+  "tilt_status":"unsupported","lateral_rotation_status":"unsupported"
+}
+```
+
+This is an illustrative subset of a summary; the full response also includes the other fields described above. Fetch the three views independently through `GET /v1/results/{rid}/samples?view=compact|native|crossings&cursor=0&limit=200` (choose one view at a time). The default view is compact; limit 1–1000. Follow each view's own next_cursor until null. Cursors are opaque offsets for that result/view; do not share across views or analyses. Response is `{"items":[...],"next_cursor":null}` on the last page. Results are session-memory resources; persist any needed data in consumer storage with source identity, profile, evidence ID, request, schema/revision, dimensions and original timing. Delete finished results with `DELETE /v1/results/{rid}`; per-session result limit is 16 and all results share the server's retained-row capacity (500,000). Closing a session removes its results; it does not erase immutable perception cache.
+
+### Primary separation, coverage and crossing timing
+
+For each supported sampled frame, let A and B be source-pixel coordinates. Raw distance is Euclidean projected pixel separation divided by the source-image diagonal (dimensionless); pixel distance can be recovered by multiplying by that diagonal. The fitted envelope is the unsmoothed time-weighted 5th/95th percentile of the eligible continuous distance observations in the same interaction. The provisional quality gates require at least 60% continuous elapsed-time coverage, 0.75 seconds supported duration, and envelope span at least 0.02 image diagonals. Isolated valid samples do not contribute supported elapsed duration. A gap exceeding 0.25 seconds, missing endpoint, identity discontinuity or scene boundary must not be bridged. Sampling below 4 Hz may inherently prevent continuous NMS edges even when visible geometry exists; use sufficient actual sampling cadence (6 Hz default, higher when justified and supported by the source), not invented upsampling.
+
+For a valid envelope, normalized separation = 100 × (raw distance − lower)/(upper − lower), clipped to [0,100]. Native raw_separation retains distance, unclipped, value, status and continuous. A value of 0 is lower-envelope compression, **not proof of contact**. 100 is upper-envelope separation, **not an absolute or physical maximum**. 50 is envelope midpoint, not a neutral body pose. Clipped samples retain unclipped values; statuses include valid, clipped_low and clipped_high. Missing distance is null. An insufficient_coverage or insufficient_span envelope makes normalized separation unavailable even if individual endpoint positions or raw distances exist. Do not treat null as zero or stretch small noisy motion into a full-range signal. A valid result job may have no valid primary separation; inspect envelope_status and coverage before consuming it. Amplitude of the fitted separation is envelope.span in diagonal units; raw extrema can be inspected in native rows.
+
+Crossings are derived from native unclipped separation through levels 0, 10, …, 100. Each crossing contains time_s, value (level), direction (expanding/compressing), segment (continuity run), estimated (interpolated inside the edge versus at a sample), and elapsed_since_previous_crossing_s (null for first in a run). Direction denotes changing scalar separation, not screen heading, speed or self-rotation. Multiple levels can be crossed within one adjacent supported edge and levels may repeat after reversal. No crossing is invented simply because a signal resumes on the other side of a level. Crossing events do not define the secondary-channel clock; use time_s.
+
+### Shared adaptive timeline and overlay
+
+Compact rows have one shared time_s and source_frame, with channels separation, A_x, A_y, B_x, B_y, A_projected_lean and B_projected_lean. Each channel has value, state, continuous. The coordinate channels are percentages of the corresponding source axis (not the distance-normalization scale): x_source = A_x × source_width/100, y_source = A_y × source_height/100. Use B analogously. Native coordinates are already source pixels; do not multiply by scale again. The source origin is the upper-left; x right, y down. Apply the consumer's own display scaling and letterbox offsets when rendering the original media, using source dimensions and the correct source presentation timestamp/ordinal. The API supports resize-only analysis mapping, not arbitrary crop/rotation/display transformations. A JPEG preview can help the user select an anchor but is not analysis input.
+
+Example compact row (illustrative):
+```json
+{"time_s":4.0,"source_frame":120,"channels":{
+  "separation":{"value":50,"state":"valid","continuous":false},
+  "A_x":{"value":25,"state":"tracked:engine","continuous":false},
+  "A_y":{"value":50,"state":"tracked:engine","continuous":false},
+  "B_x":{"value":47.94695,"state":"tracked:engine","continuous":false},
+  "B_y":{"value":50,"state":"tracked:engine","continuous":false},
+  "A_projected_lean":{"value":50,"state":"suppressed","continuous":false},
+  "B_projected_lean":{"value":null,"state":"unknown","continuous":false}
+}}
+```
+
+This row places A at (320,360), B approximately (614,360) in a 1280×720 source; draw the connecting line only when both positions are supported. An unknown endpoint is not a fixed point at (0,0). Keep both positions even during common translation with constant separation. Native rows expose frame (analysis sample index), source_frame, time_s, A/B objects (xy_source_px, status, provenance, continuous), raw_separation, channels and secondary A/B. A native row example showing its key components:
+```json
+{"frame":24,"source_frame":120,"time_s":4.0,
+ "A":{"xy_source_px":[320,360],"status":"tracked","provenance":"engine","continuous":false},
+ "B":{"xy_source_px":[613.72096,360],"status":"tracked","provenance":"engine","continuous":false},
+ "raw_separation":{"time_s":4.0,"distance":0.2,"value":50,"unclipped":50,"status":"valid","continuous":false},
+ "secondary":{"A":{"time_s":4.0,"raw_angle_deg":3,"value":50,"state":"suppressed","continuous":false},
+              "B":{"time_s":4.0,"raw_angle_deg":null,"value":null,"state":"unknown","continuous":false}}}
+```
+Native rows also contain the full channels map as in the compact example; raw-distance figures are rounded for illustration. Consult live schema/data.
+
+For playback, find adjacent compact timestamps bracketing the desired time. Only linearly interpolate a channel if it is listed in compact.linear_channels, both values are nonnull, the later row marks continuous true and the states are compatible. Otherwise show the exact sampled value at its timestamp or unknown between samples; no hold, extrapolation or silent bridging. Preserve native rows for exact evidence inspection. The compact tolerances are channel-specific: separation and projected lean use 2 normalized units; each coordinate axis tolerance is 100 × 2/(axis_size × √2), giving a combined maximum 2 source pixels of sampled reconstruction error per endpoint. These are bounds relative to accepted native geometry, not physical tracking accuracy and not a guarantee about unobserved motion between samples. Do not derive the primary signal from interpolated coordinates, force a fixed reduction ratio or discard keys at state changes.
+
+### Manual focal workflow: unidentified moving point or environmental reference
+
+Use an arbitrary scene point when an intended feature is not in the engine inventory, or when one relevant person interacts with the scene. Choose a textured feature attached to the intended reference, not empty background or a fixed screen coordinate. For example, select a person's hip or wrist as A, and a visible bench corner as B. Obtain the exact sampled source-frame ordinal from geometry and the click's source pixels (invert display scaling/letterboxing). Send the same request with one slot replaced by null and one manual anchor:
+```json
+{
+  "result_type":"nms",
+  "analysis_id":"analysis-id-from-analysis-job",
+  "evidence_id":"evidence-id-from-analysis-metadata",
+  "scene_id":0,"interaction_id":"bench-interaction",
+  "start_source_frame":120,"end_source_frame":240,
+  "focals":{"A":"s0p1/left_wrist","B":null},
+  "manual":{"slot":"B","kind":"environment","source_frame":180,"xy_source_px":[850,510]}
+}
+```
+
+Use kind moving instead for an unidentified moving feature; A or B can be replaced. There must be exactly one anchor on a sampled frame inside the interval, one null focal ID, and one valid engine endpoint. Coordinates must be inside the original raster. The engine verifies the source file against evidence, decodes the original video with exact sampled ordinals/timestamps/raster, tracks the chosen point forward and backward using checked local optical flow within the interval, and stops on lost evidence or a gap. It never reuses a JPEG preview, invents a stationary world point, or reidentifies an arbitrary feature after failure. Environmental intent does not prove stationarity; a fixed world feature can move on screen with the camera. NMS is projected image separation, not camera-compensated world distance. The manual anchor's native status is manual_anchor, tracked samples use tracked, unavailable samples are unknown; provenance identifies manual_moving or manual_environment. The manual endpoint has no supported body orientation. The other endpoint and original analysis remain unchanged; the new interaction result recomputes its envelope and dependent channels. The consumer owns the selection, manual point and undo history. To undo, reuse the original result or submit the original focal pair. Do not carry manual selections into another interaction, scene or analysis. Multiple anchors and simultaneous manual endpoints are not supported.
+
+### Secondary orientation: intended semantics versus supported evidence
+
+Lean is inclination along the interaction axis (toward/away from the partner); tilt is inclination perpendicular to that axis, with camera-relative toward/away convention where observable. Lateral Rotation is yaw-like self-rotation about a local vertical axis, not movement of the connecting line, not twist of an individual joint, and not orbital bearing. These are independent channels for each endpoint, separate from separation and its derivative.
+
+The current implementation exposes **provisional projected lean only**, using image raster-up, shoulder/hip midpoints, the lateral direction toward the partner and explicit geometry/continuity checks. It is not gravity-referenced physical lean or a general 3D orientation estimate. Degenerate near-vertical interaction axes, missing torso evidence, inverted torso, same-person focal pairs and a manual endpoint do not establish a supported body orientation. Do not label projected lean as physical tilt or lateral rotation. Planned tilt, physical lean and lateral rotation are unsupported; do not create fictitious 50 values or angle fields.
+
+Projected lean has a fixed reference range, not a per-interaction envelope: −45° maps to 0 (away), 0° to 50 (neutral), +45° to 100 (toward), clipping beyond. Activation magnitude 10°, release 6°, same-sign persistence 0.15 seconds, maximum continuity gap 0.25 seconds. These provisional thresholds suppress small/transient apparent inclination without boosting minor movement to full scale. Native secondary values retain raw_angle_deg when supported. State active_positive/active_negative denotes qualified direction; suppressed means measured but not activated, and neutral means exactly zero measured angle. Both yield 50; unknown yields null, not 50. State changes and evidence discontinuities reset continuity; opposite direction requires its own activation. A/B channels can change independently of separation and each other. Do not invent tilt/lateral rotation reference ranges before those attributes are implemented and validated.
+
+### Gross-motion interoperability and consumer workflow
+
+NMS uses explicit focal geometry, not a gross velocity source. For legacy interpreted velocity requests, discover `gross_motion.interpretation_motion_source` and the advertised supported sources. `gross_visual` captures checked local visual movement independently of anatomical joints; `gross_box` measures displacement of visible box centers. Use either when anatomy-derived motion is unsuitable, with explicit provenance and no automatic fallback. Example:
+```json
+{"motion_source":"gross_visual","measurements":["relative_velocity"],
+ "relationships":["person_person"],"focal_ids":["s0p1","s0p2"],
+ "reference":{"frame":"image","source_id":"s0p1","target_id":"s0p2"}}
+```
+Send to the ordinary results endpoint without result_type. Gross supports velocity/relative_velocity, person_person in image or environment and person_environment only with environment reference. Environment residual is conditional on accepted camera evidence. Pair vectors are target minus source; for person_environment the velocity is person relative to environment. Units source pixels/s; unknown evidence stays null. Person target/region selection only; no point selections, aliases, transforms or interpolation. Keep geometry and checked sources independently available. Results retain legacy series/sample schema with motion_source provenance.
+
+Recommended integration order: (1) launch and discover capabilities; (2) analyze and load scene, target/region/point and geometry inventory; (3) display source-aligned overlays and select a meaningful interval and endpoints; (4) submit NMS and inspect envelope/coverage; (5) load compact signal plus crossing events, use native view for diagnostics; (6) if evidence is insufficient, inspect selection, choose better-supported focal points or use one scoped manual point where appropriate; (7) retain request and result provenance, let users undo or choose a different interaction, release unused results. Do not silently switch focal or evidence source, assume a person left from missing geometry, or represent an unavailable signal as rest.
+
+### Validation and current limitations
+
+The alpha NMS API passed 17 synthetic authenticated lifecycle checks including actual media decoding for both manual slots. The actual default engine then passed eight re-encoded workout, dance and controlled-motion fixture runs and 32 legacy source checks. Of 41 enumerated combinations, 11 qualified for normalized separation (2/15 person pairs, 5/18 within-person, 4/8 manual-environment); 29 had insufficient coverage and one insufficient span. These combinations were not curated meaningful user-selected interactions and the rates are not a general success probability. Compact timeline retained 1,067 of 1,816 native rows; observed maximum reconstruction differences were 1.92 source pixels and 1.93 normalized separation units, within the designed tolerances. This verifies representation against engine evidence, not real-world anatomy, identity, physical distance or stationarity. Focal choice, occlusion, tracking, source cadence and actual span matter. Preserve conservative unknowns; consumer qualitative testing on intended media remains necessary. Current limitations include incomplete evidence coverage, projected-only geometry, local single-anchor manual tracking, unsupported physical orientation, and no automatic interaction or focal recommendation. No consumer implementation or workflow is mandatory solely because this guide exists.
+
 
 ## Consumer requirements
 
